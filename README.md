@@ -69,6 +69,7 @@ EOF
 
 Forma is designed for drop-in agent use via **MCP**, **CLI**, **Agent Skills**, or **GBNF constrained decoding**:
 
+- **ChatGPT & Codex plugin:** [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json) + [`plugins/forma/`](plugins/forma/) (`codex plugin marketplace add wrong-nebula/forma && codex plugin add forma@forma`)
 - **LLM Agent Skill:** [`SKILL.md`](SKILL.md)
 - **Machine-readable index:** [`llms.txt`](llms.txt)
 - **Full agent integration guide:** [`AGENTS.md`](AGENTS.md)

@@ -1,0 +1,55 @@
+{
+  "name": "forma",
+  "version": "0.4.3",
+  "description": "Build, inspect, render, and export watertight 3D CAD and mesh models using Forma's pure-Rust engine and 4-tool stdio MCP server.",
+  "author": {
+    "name": "wrong-nebula",
+    "url": "https://github.com/wrong-nebula"
+  },
+  "homepage": "https://github.com/wrong-nebula/forma",
+  "repository": "https://github.com/wrong-nebula/forma",
+  "license": "GPL-3.0-or-later",
+  "keywords": [
+    "3d",
+    "cad",
+    "mesh",
+    "csg",
+    "gears",
+    "blender",
+    "glb",
+    "step",
+    "3mf",
+    "stl",
+    "mcp",
+    "wasm",
+    "rust",
+    "forma"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Forma 3D",
+    "shortDescription": "Headless 3D CAD & mesh engine",
+    "longDescription": "Create, modify, inspect, render, and export watertight 3D polyhedral CAD and mesh models locally using Forma's pure-Rust modeling engine and compact 4-tool stdio MCP server (eval, inspect, tx, export). Built for developers, hardware engineers, and AI agents producing mechanical parts, involute gears, enclosures, threads, lofts, pipes, multi-part scenes, booleans, 4-view studio PNG previews, dimensioned SVG blueprints, and GLB, faceted STEP, 3MF, STL, OBJ, or local Blender (.blend) exports. Runs locally via npx forma-3d (Node.js 18+) with zero GPU required; animation, rigging, and raytraced rendering are out of scope.",
+    "developerName": "wrong-nebula",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Interactive",
+      "Read",
+      "Write"
+    ],
+    "websiteURL": "https://github.com/wrong-nebula/forma",
+    "supportURL": "https://github.com/wrong-nebula/forma/issues",
+    "defaultPrompt": [
+      "Model a 5-hole steel mounting flange, check watertightness, and export GLB plus a 4-view PNG preview.",
+      "Design a beveled hollow electronics enclosure in mm with 2.5 mm walls and export 3MF and SVG blueprint.",
+      "Create a helical threaded titanium hex bolt, verify invariants, and render a studio preview."
+    ],
+    "brandColor": "#0F766E",
+    "brandColorDark": "#2DD4BF",
+    "composerIcon": "./assets/icon.svg",
+    "composerIconDark": "./assets/icon-dark.svg",
+    "logo": "./assets/icon.svg",
+    "logoDark": "./assets/icon-dark.svg"
+  }
+}

@@ -2,7 +2,23 @@
 
 Use this guide to connect an AI coding agent, cloud VM, or local LLM to Forma over MCP, shell CLI, grammar-constrained decoding, or an air-gapped sandbox zip.
 
-## Option A: Connect via MCP (recommended for interactive agents)
+## Option A: Install the ChatGPT and Codex plugin
+
+This repository ships a ready-to-install plugin bundle ([`plugins/forma/`](../../plugins/forma/)) and repository marketplace catalog ([`.agents/plugins/marketplace.json`](../../.agents/plugins/marketplace.json)) that conform to the Agent Plugins 1.0.0 schema (`plugin.json` + `mcp.json`) with a `.codex-plugin/plugin.json` compatibility fallback. Installing it bundles both the `forma` Agent Skill and the `forma` stdio MCP server (`npx -y -p forma-3d forma-3d-mcp`, requiring Node.js 18+ locally).
+
+### Codex CLI
+
+```bash
+codex plugin marketplace add wrong-nebula/forma
+codex plugin add forma@forma
+```
+
+### ChatGPT Desktop and Enterprise Workspaces
+
+- **Workspace admins (ChatGPT Business / Enterprise):** open **Admin > Plugins > Import marketplace** and enter `https://github.com/wrong-nebula/forma`.
+- **Desktop local testing:** install from the repository marketplace in Codex desktop or ChatGPT desktop. Because the plugin runs a local stdio MCP server (`forma-3d-mcp`), it runs on desktop and CLI environments; for air-gapped cloud ChatGPT Code Interpreter sessions, use Option D below.
+
+## Option B: Connect via MCP manually (Claude Code, Cursor, Antigravity, or custom clients)
 
 Forma exposes a stdio JSON-RPC 2.0 MCP server (`protocolVersion: "2024-11-05"`) with four tools (`eval`, `inspect`, `tx`, `export`) totaling `721` `o200k` tokens.
 
@@ -60,7 +76,7 @@ Expected result: two JSON-RPC response lines where `id: 2` lists `eval`, `inspec
    - `{"topic": "scene"}`: multi-part scene export & rendering (`export(..., scene: true)` for `.glb`, `.blend`, `.png`, and `.svg`), `_tmp` locals, and `del("name")`.
 4. **Preview once and export:** Call `export` with `{"path": "preview.png", "scene": true, "size": 512}` (or `{"path": "blueprint.svg", "scene": true}`) to visually verify all named scene parts together with their materials — no dummy boolean-merged assembly needed — then export the final asset (`{"path": "model.glb"}`, `{"path": "model.blend"}`, or `{"path": "scene.glb", "scene": true}`).
 
-## Option B: Drive Forma from a shell-capable agent or VM (`boat.dev`, E2B, Modal)
+## Option C: Drive Forma from a shell-capable agent or VM (`boat.dev`, E2B, Modal)
 
 Agents with terminal access (Claude Code, Codex, `boat.dev`, E2B, Modal, Daytona) can use the drop-in [`SKILL.md`](../../SKILL.md) file directly with no MCP configuration:
 
@@ -68,7 +84,7 @@ Agents with terminal access (Claude Code, Codex, `boat.dev`, E2B, Modal, Daytona
 2. Instruct the agent to fetch the compiled language reference once with `npx forma-3d spec` (or `forma spec` natively) and run every script through `eval --strict`.
 3. Inspect the exit code in automation: `0` means valid geometry, `3` means strict invariant failure (`WT!=ok` or `NM>0`).
 
-## Option C: Air-gapped / no-network sandboxes (ChatGPT VM & Custom GPTs)
+## Option D: Air-gapped / no-network sandboxes (ChatGPT VM & Custom GPTs)
 
 In offline containers without outbound internet (such as ChatGPT Code Interpreter), upload `forma-sandbox-linux-x86_64.zip` from GitHub Releases (contains static `musl` `forma`, zero-dep [`sandbox/forma.py`](../../sandbox/forma.py), and `SKILL.md`):
 
@@ -87,7 +103,7 @@ print(forma.eval_pipe(
 
 `sandbox/forma.py` automatically copies the binary out of `noexec` mounts (such as `/mnt/data`) to `/tmp/forma` with `chmod 0755`.
 
-## Option D: Constrain local LLMs with the GBNF grammar
+## Option E: Constrain local LLMs with the GBNF grammar
 
 For `llama.cpp`, `vLLM`, or `XGrammar`, export the embedded `Forma-Pipe` grammar directly from the CLI:
 

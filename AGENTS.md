@@ -25,7 +25,7 @@ Add to your MCP client config (Claude Code, Cursor, Codex, Antigravity, etc.) â€
 }
 ```
 
-> Also see [`SKILL.md`](SKILL.md) for a compact, drop-in Agent Skill file ready for LLM skill loaders.
+> **ChatGPT & Codex plugin:** Install the bundled Agent Skill and stdio MCP server together via `codex plugin marketplace add wrong-nebula/forma && codex plugin add forma@forma` (or import `https://github.com/wrong-nebula/forma` in ChatGPT Admin > Plugins > Import marketplace). Also see [`SKILL.md`](SKILL.md) for a compact, drop-in Agent Skill file ready for LLM skill loaders.
 
 ### Exposed Tools
 | Tool | Purpose |
