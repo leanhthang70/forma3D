@@ -1,16 +1,19 @@
-//! Ultra-fast (<3 ms), zero-dependency pure-Rust headless software 3D preview renderer.
+//! Ultra-fast (<5 ms), zero-dependency pure-Rust headless software 3D preview renderer.
 //!
-//! Renders a 2x2 multi-view studio contact sheet (Front / Right / Top / Isometric 3/4)
-//! with Z-buffered hemisphere+key+rim shading, per-face PBR base colors, sharp feature-edge
-//! overlays, and a zero-dependency pure-Rust PNG encoder (for VLM visual inspection without
-//! needing a GPU, X11/Wayland, or Blender).
+//! Renders a 2x2 multi-view studio contact sheet (Front / Right / Top / Isometric 3/4) or
+//! single named views with Z-buffered Studio PBR shading (linear-space GGX microfacet specular,
+//! analytic studio IBL reflections, Schlick Fresnel, ACES filmic tone mapping, and crease-aware
+//! smooth shading), sharp feature-edge overlays, branchless SSAO-lite, and a zero-dependency
+//! pure-Rust PNG encoder (for VLM visual inspection without needing a GPU, X11/Wayland, or Blender).
 
 use crate::math::Vec3;
-use crate::mesh::PolyMesh;
+use crate::mesh::{Material, PolyMesh};
 use std::cell::RefCell;
+use std::f32::consts::PI;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::sync::OnceLock;
 
 thread_local! {
     static RENDER_POOL: RefCell<Framebuffer> = RefCell::new(Framebuffer {
@@ -169,6 +172,128 @@ impl Framebuffer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn raster_tri_smooth(
+        &mut self,
+        p0: [f32; 3],
+        p1: [f32; 3],
+        p2: [f32; 3],
+        n0: [f32; 3],
+        n1: [f32; 3],
+        n2: [f32; 3],
+        mat: &PreviewMaterial,
+        lights: &StudioLights,
+        vp: (i32, i32, i32, i32), // (x0, y0, x1, y1)
+    ) {
+        let area = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]);
+        let abs_area = area.abs();
+        if abs_area < 1e-4 {
+            return;
+        }
+
+        let min_x = p0[0].min(p1[0]).min(p2[0]).floor() as i32;
+        let max_x = p0[0].max(p1[0]).max(p2[0]).ceil() as i32;
+        let min_y = p0[1].min(p1[1]).min(p2[1]).floor() as i32;
+        let max_y = p0[1].max(p1[1]).max(p2[1]).ceil() as i32;
+
+        let x0 = min_x.max(vp.0);
+        let x1 = max_x.min(vp.2 - 1);
+        let y0 = min_y.max(vp.1);
+        let y1 = max_y.min(vp.3 - 1);
+        if x0 > x1 || y0 > y1 {
+            return;
+        }
+
+        let sign = area.signum();
+        let inv_area_s = 1.0 / abs_area;
+
+        let e0_dx = (p1[1] - p2[1]) * sign;
+        let e0_dy = (p2[0] - p1[0]) * sign;
+        let e1_dx = (p2[1] - p0[1]) * sign;
+        let e1_dy = (p0[0] - p2[0]) * sign;
+        let e2_dx = (p0[1] - p1[1]) * sign;
+        let e2_dy = (p1[0] - p0[0]) * sign;
+
+        let dz_dw1 = (p1[2] - p0[2]) * inv_area_s;
+        let dz_dw2 = (p2[2] - p0[2]) * inv_area_s;
+        let dz_dx = e1_dx * dz_dw1 + e2_dx * dz_dw2;
+        let dz_dy = e1_dy * dz_dw1 + e2_dy * dz_dw2;
+
+        let dnx_dw1 = (n1[0] - n0[0]) * inv_area_s;
+        let dnx_dw2 = (n2[0] - n0[0]) * inv_area_s;
+        let dnx_dx = e1_dx * dnx_dw1 + e2_dx * dnx_dw2;
+        let dnx_dy = e1_dy * dnx_dw1 + e2_dy * dnx_dw2;
+
+        let dny_dw1 = (n1[1] - n0[1]) * inv_area_s;
+        let dny_dw2 = (n2[1] - n0[1]) * inv_area_s;
+        let dny_dx = e1_dx * dny_dw1 + e2_dx * dny_dw2;
+        let dny_dy = e1_dy * dny_dw1 + e2_dy * dny_dw2;
+
+        let dnz_dw1 = (n1[2] - n0[2]) * inv_area_s;
+        let dnz_dw2 = (n2[2] - n0[2]) * inv_area_s;
+        let dnz_dx = e1_dx * dnz_dw1 + e2_dx * dnz_dw2;
+        let dnz_dy = e1_dy * dnz_dw1 + e2_dy * dnz_dw2;
+
+        let px0 = x0 as f32 + 0.5;
+        let py0 = y0 as f32 + 0.5;
+        let mut w0_row = ((p1[0] - px0) * (p2[1] - py0) - (p2[0] - px0) * (p1[1] - py0)) * sign;
+        let mut w1_row = ((p2[0] - px0) * (p0[1] - py0) - (p0[0] - px0) * (p2[1] - py0)) * sign;
+        let mut w2_row = ((p0[0] - px0) * (p1[1] - py0) - (p1[0] - px0) * (p0[1] - py0)) * sign;
+
+        let mut z_row = p0[2] + w1_row * dz_dw1 + w2_row * dz_dw2;
+        let mut nx_row = n0[0] + w1_row * dnx_dw1 + w2_row * dnx_dw2;
+        let mut ny_row = n0[1] + w1_row * dny_dw1 + w2_row * dny_dw2;
+        let mut nz_row = n0[2] + w1_row * dnz_dw1 + w2_row * dnz_dw2;
+
+        let lut = tonemap_lut();
+        let x0u = x0 as usize;
+        let x1u = x1 as usize;
+        for y in y0..=y1 {
+            let row = y as usize * self.w;
+            let z_slice = &mut self.zbuf[row + x0u..=row + x1u];
+            let rgb_slice = &mut self.rgb[(row + x0u) * 3..(row + x1u + 1) * 3];
+            let mut w0 = w0_row;
+            let mut w1 = w1_row;
+            let mut w2 = w2_row;
+            let mut z = z_row;
+            let mut nx = nx_row;
+            let mut ny = ny_row;
+            let mut nz = nz_row;
+            let mut entered = false;
+            for (dx, zslot) in z_slice.iter_mut().enumerate() {
+                if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
+                    entered = true;
+                    if z < *zslot {
+                        *zslot = z;
+                        let len_sq = nx * nx + ny * ny + nz * nz;
+                        let inv_len = if len_sq > 1e-10 { len_sq.sqrt().recip() } else { 1.0 };
+                        let col = mat.shade([nx * inv_len, ny * inv_len, nz * inv_len], lights, lut);
+                        let ci = dx * 3;
+                        rgb_slice[ci] = col[0];
+                        rgb_slice[ci + 1] = col[1];
+                        rgb_slice[ci + 2] = col[2];
+                    }
+                } else if entered {
+                    break;
+                }
+                w0 += e0_dx;
+                w1 += e1_dx;
+                w2 += e2_dx;
+                z += dz_dx;
+                nx += dnx_dx;
+                ny += dny_dx;
+                nz += dnz_dx;
+            }
+            w0_row += e0_dy;
+            w1_row += e1_dy;
+            w2_row += e2_dy;
+            z_row += dz_dy;
+            nx_row += dnx_dy;
+            ny_row += dny_dy;
+            nz_row += dnz_dy;
+        }
+    }
+
     fn draw_line_z(
         &mut self,
         p0: [f32; 3],
@@ -275,6 +400,337 @@ fn project_view_bounds(verts: &[Vec3], cam: &OrthoCam) -> (f64, f64, f64, f64, f
 
 type ViewSpec<'a> = (&'a str, OrthoCam, (i32, i32, i32, i32));
 
+#[inline(always)]
+fn srgb_to_linear(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    c * (c * (c * 0.30530601 + 0.68217111) + 0.01252288)
+}
+
+fn tonemap_lut() -> &'static [u8; 1024] {
+    static LUT: OnceLock<[u8; 1024]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = [0u8; 1024];
+        for (i, slot) in table.iter_mut().enumerate() {
+            let u = (i as f32) / 1023.0;
+            let linear = if u >= 0.9995 { 2000.0 } else { u / (1.0 - u) };
+            // Narkowicz ACES filmic tone curve calibrated for studio exposure, followed by exact sRGB encoding.
+            let x = linear * 0.72;
+            let mapped = ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)).clamp(0.0, 1.0);
+            let srgb = if mapped <= 0.0031308 {
+                mapped * 12.92
+            } else {
+                1.055 * mapped.powf(1.0 / 2.4) - 0.055
+            };
+            *slot = (srgb.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        }
+        table
+    })
+}
+
+#[inline(always)]
+fn tonemap_srgb_u8(linear: f32, lut: &[u8; 1024]) -> u8 {
+    let x = linear.max(0.0);
+    let idx = ((x / (x + 1.0)) * 1023.0) as usize;
+    lut[idx.min(1023)]
+}
+
+#[inline(always)]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0).max(1e-5)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline(always)]
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline(always)]
+fn vec3_to_f32(v: Vec3) -> [f32; 3] {
+    [v.x as f32, v.y as f32, v.z as f32]
+}
+
+struct StudioLights {
+    right: [f32; 3],
+    up: [f32; 3],
+    view: [f32; 3],
+    key_dir: [f32; 3],
+    key_half: [f32; 3],
+    key_fresnel_pow5: f32,
+    fill_dir: [f32; 3],
+    fill_half: [f32; 3],
+    fill_fresnel_pow5: f32,
+}
+
+impl StudioLights {
+    fn from_cam(cam: &OrthoCam) -> Self {
+        let view_v = -cam.fwd;
+        let key_v = (cam.right * 0.48 + cam.up * 0.66 + view_v * 0.58).normalized();
+        let fill_v = (-cam.right * 0.66 + cam.up * 0.28 + view_v * 0.68).normalized();
+        let key_h = (key_v + view_v).normalized();
+        let fill_h = (fill_v + view_v).normalized();
+        let key_om = (1.0 - view_v.dot(key_h).clamp(0.0, 1.0)) as f32;
+        let fill_om = (1.0 - view_v.dot(fill_h).clamp(0.0, 1.0)) as f32;
+        let key_om2 = key_om * key_om;
+        let fill_om2 = fill_om * fill_om;
+        Self {
+            right: vec3_to_f32(cam.right),
+            up: vec3_to_f32(cam.up),
+            view: vec3_to_f32(view_v),
+            key_dir: vec3_to_f32(key_v),
+            key_half: vec3_to_f32(key_h),
+            key_fresnel_pow5: key_om2 * key_om2 * key_om,
+            fill_dir: vec3_to_f32(fill_v),
+            fill_half: vec3_to_f32(fill_h),
+            fill_fresnel_pow5: fill_om2 * fill_om2 * fill_om,
+        }
+    }
+}
+
+struct PreviewMaterial {
+    diffuse_over_pi: [f32; 3],
+    diffuse_ibl: [f32; 3],
+    f0: [f32; 3],
+    f90_ibl: [f32; 3],
+    multi_scatter: [f32; 3],
+    roughness: f32,
+    r2: f32,
+    alpha: f32,
+    a2: f32,
+    a2_m1: f32,
+    env_sky_e0: f32,
+    env_sky_e1: f32,
+    env_band_inv_w: f32,
+    env_band_strength: f32,
+    env_key_w: f32,
+    env_key_scale: f32,
+    env_left_w: f32,
+    env_left_scale: f32,
+}
+
+impl PreviewMaterial {
+    fn from_params(color_srgb: [f32; 3], metallic: f32, roughness: f32) -> Self {
+        let metallic = metallic.clamp(0.0, 1.0);
+        let roughness = roughness.clamp(0.05, 1.0);
+        let base_lin = [
+            srgb_to_linear(color_srgb[0]),
+            srgb_to_linear(color_srgb[1]),
+            srgb_to_linear(color_srgb[2]),
+        ];
+        let one_minus_m = 1.0 - metallic;
+        let diffuse_ibl = [
+            base_lin[0] * one_minus_m,
+            base_lin[1] * one_minus_m,
+            base_lin[2] * one_minus_m,
+        ];
+        let inv_pi = 1.0 / PI;
+        let diffuse_over_pi = [
+            diffuse_ibl[0] * inv_pi,
+            diffuse_ibl[1] * inv_pi,
+            diffuse_ibl[2] * inv_pi,
+        ];
+        let f0 = [
+            0.04 + (base_lin[0] - 0.04) * metallic,
+            0.04 + (base_lin[1] - 0.04) * metallic,
+            0.04 + (base_lin[2] - 0.04) * metallic,
+        ];
+        let max_r = 1.0 - roughness;
+        let f90_ibl = [f0[0].max(max_r), f0[1].max(max_r), f0[2].max(max_r)];
+        // Cheap multi-scattering energy boost so rough metals stay rich rather than overly dark.
+        let ms_k = 0.45 * roughness * metallic;
+        let multi_scatter = [
+            1.0 + f0[0] * ms_k,
+            1.0 + f0[1] * ms_k,
+            1.0 + f0[2] * ms_k,
+        ];
+        let r2 = roughness * roughness;
+        let alpha = r2;
+        let a2 = alpha * alpha;
+        Self {
+            diffuse_over_pi,
+            diffuse_ibl,
+            f0,
+            f90_ibl,
+            multi_scatter,
+            roughness,
+            r2,
+            alpha,
+            a2,
+            a2_m1: a2 - 1.0,
+            env_sky_e0: -0.22 - 0.55 * r2,
+            env_sky_e1: 0.24 + 0.55 * r2,
+            env_band_inv_w: 1.0 / (0.12 + 0.52 * r2),
+            env_band_strength: 0.52 * (1.0 - 0.85 * roughness),
+            env_key_w: 0.10 + 0.90 * r2,
+            env_key_scale: 1.0 / (1.0 + 3.2 * r2),
+            env_left_w: 0.09 + 0.85 * r2,
+            env_left_scale: 1.0 / (1.0 + 3.0 * r2),
+        }
+    }
+
+    fn from_material(material: &Material) -> Self {
+        Self::from_params(
+            [material.color[0], material.color[1], material.color[2]],
+            material.metallic,
+            material.roughness,
+        )
+    }
+
+    fn fallback() -> Self {
+        Self::from_params([0.66, 0.75, 0.86], 0.0, 0.65)
+    }
+
+    /// Evaluate analytic prefiltered studio HDRI radiance along reflection direction `r`.
+    #[inline(always)]
+    fn sample_studio_env(&self, rx: f32, ry: f32) -> [f32; 3] {
+        // Studio dome sweep: warm neutral floor -> dark horizon band -> bright studio ceiling.
+        let sky_t = smoothstep(self.env_sky_e0, self.env_sky_e1, ry);
+        let mut er = 0.24 + (0.78 - 0.24) * sky_t;
+        let mut eg = 0.23 + (0.83 - 0.23) * sky_t;
+        let mut eb = 0.23 + (0.91 - 0.23) * sky_t;
+
+        // Crisp dark horizon contrast band (signature studio metal reflection cue).
+        let band_d = ((ry + 0.05).abs() * self.env_band_inv_w).min(1.0);
+        let band = (1.0 - band_d) * (1.0 - band_d) * self.env_band_strength;
+        let band_keep = 1.0 - band;
+        er *= band_keep;
+        eg *= band_keep;
+        eb *= band_keep;
+
+        // Overhead-right warm key softbox panel.
+        let kdx = rx - 0.42;
+        let kdy = ry - 0.56;
+        let kd2 = kdx * kdx * 1.15 + kdy * kdy * 1.55;
+        let kt = self.env_key_w / (self.env_key_w + kd2);
+        let key_box = kt * kt * self.env_key_scale;
+        er += 2.25 * key_box;
+        eg += 2.16 * key_box;
+        eb += 2.02 * key_box;
+
+        // Left cool vertical strip softbox.
+        let ldx = rx + 0.78;
+        let ldy = ry - 0.12;
+        let ld2 = ldx * ldx * 2.5 + ldy * ldy * 0.48;
+        let lt = self.env_left_w / (self.env_left_w + ld2);
+        let left_box = lt * lt * self.env_left_scale;
+        er += 1.20 * left_box;
+        eg += 1.34 * left_box;
+        eb += 1.58 * left_box;
+
+        // Soft warm lower-right bounce card so metallic undersides keep readable form.
+        let bdx = rx - 0.55;
+        let bdy = ry + 0.58;
+        let bd2 = bdx * bdx + bdy * bdy;
+        let bounce = 0.18 / (0.35 + self.r2 + bd2);
+        er += 0.52 * bounce;
+        eg += 0.48 * bounce;
+        eb += 0.44 * bounce;
+
+        [er, eg, eb]
+    }
+
+    /// Evaluate linear-space Studio PBR (GGX direct key/fill + analytic studio IBL) and tonemap to sRGB.
+    #[inline(always)]
+    fn shade(&self, n: [f32; 3], lights: &StudioLights, lut: &[u8; 1024]) -> [u8; 3] {
+        let ndotv = dot3(n, lights.view).clamp(0.02, 1.0);
+        let alpha = self.alpha;
+        let one_minus_a = 1.0 - alpha;
+        let v_term = ndotv * one_minus_a + alpha;
+
+        // Direct key light (warm studio softbox).
+        let ndotl_k = dot3(n, lights.key_dir).max(0.0);
+        let (mut r_lin, mut g_lin, mut b_lin) = if ndotl_k > 0.0 {
+            let ndoth = dot3(n, lights.key_half).max(0.0);
+            let denom = ndoth * ndoth * self.a2_m1 + 1.0;
+            let d_ggx = self.a2 / (PI * denom * denom).max(1e-6);
+            // Hammon height-correlated GGX visibility approximation (no sqrt).
+            let vis = 0.5 / (ndotl_k * v_term + ndotv * (ndotl_k * one_minus_a + alpha)).max(1e-5);
+            let spec_k = d_ggx * vis;
+            let fp = lights.key_fresnel_pow5;
+            let fk0 = self.f0[0] + (1.0 - self.f0[0]) * fp;
+            let fk1 = self.f0[1] + (1.0 - self.f0[1]) * fp;
+            let fk2 = self.f0[2] + (1.0 - self.f0[2]) * fp;
+            let irr_r = ndotl_k * 1.48;
+            let irr_g = ndotl_k * 1.43;
+            let irr_b = ndotl_k * 1.36;
+            (
+                irr_r * (self.diffuse_over_pi[0] * (1.0 - fk0) + spec_k * fk0 * self.multi_scatter[0]),
+                irr_g * (self.diffuse_over_pi[1] * (1.0 - fk1) + spec_k * fk1 * self.multi_scatter[1]),
+                irr_b * (self.diffuse_over_pi[2] * (1.0 - fk2) + spec_k * fk2 * self.multi_scatter[2]),
+            )
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+
+        // Direct fill light (cool left studio fill).
+        let ndotl_f = dot3(n, lights.fill_dir).max(0.0);
+        if ndotl_f > 0.0 {
+            let ndoth = dot3(n, lights.fill_half).max(0.0);
+            let denom = ndoth * ndoth * self.a2_m1 + 1.0;
+            let d_ggx = self.a2 / (PI * denom * denom).max(1e-6);
+            let vis = 0.5 / (ndotl_f * v_term + ndotv * (ndotl_f * one_minus_a + alpha)).max(1e-5);
+            let spec_f = d_ggx * vis;
+            let fp = lights.fill_fresnel_pow5;
+            let ff0 = self.f0[0] + (1.0 - self.f0[0]) * fp;
+            let ff1 = self.f0[1] + (1.0 - self.f0[1]) * fp;
+            let ff2 = self.f0[2] + (1.0 - self.f0[2]) * fp;
+            let irr_r = ndotl_f * 0.44;
+            let irr_g = ndotl_f * 0.48;
+            let irr_b = ndotl_f * 0.55;
+            r_lin += irr_r * (self.diffuse_over_pi[0] * (1.0 - ff0) + spec_f * ff0 * self.multi_scatter[0]);
+            g_lin += irr_g * (self.diffuse_over_pi[1] * (1.0 - ff1) + spec_f * ff1 * self.multi_scatter[1]);
+            b_lin += irr_b * (self.diffuse_over_pi[2] * (1.0 - ff2) + spec_f * ff2 * self.multi_scatter[2]);
+        }
+
+        // Schlick-Roughness Fresnel for studio IBL (Lagarde approximation).
+        let omv = 1.0 - ndotv;
+        let omv2 = omv * omv;
+        let fres_v = omv2 * omv2 * omv;
+        let fi0 = self.f0[0] + (self.f90_ibl[0] - self.f0[0]) * fres_v;
+        let fi1 = self.f0[1] + (self.f90_ibl[1] - self.f0[1]) * fres_v;
+        let fi2 = self.f0[2] + (self.f90_ibl[2] - self.f0[2]) * fres_v;
+
+        // Diffuse studio hemisphere irradiance.
+        let up_t = 0.5 + 0.5 * dot3(n, lights.up);
+        let amb_r = 0.34 + (0.86 - 0.34) * up_t;
+        let amb_g = 0.34 + (0.90 - 0.34) * up_t;
+        let amb_b = 0.36 + (0.97 - 0.36) * up_t;
+        r_lin += self.diffuse_ibl[0] * (1.0 - fi0) * amb_r * 0.72;
+        g_lin += self.diffuse_ibl[1] * (1.0 - fi1) * amb_g * 0.72;
+        b_lin += self.diffuse_ibl[2] * (1.0 - fi2) * amb_b * 0.72;
+
+        // Specular studio IBL along reflected view vector R = 2*(N.V)*N - V.
+        let two_ndotv = 2.0 * ndotv;
+        let ref_v = [
+            two_ndotv * n[0] - lights.view[0],
+            two_ndotv * n[1] - lights.view[1],
+            two_ndotv * n[2] - lights.view[2],
+        ];
+        let rx = dot3(ref_v, lights.right);
+        let ry = dot3(ref_v, lights.up);
+        let env = self.sample_studio_env(rx, ry);
+        // Subtle roughness attenuation for dielectric specular environment reflection.
+        let ibl_scale = 1.0 - 0.25 * self.roughness * (1.0 - self.f0[0].max(self.f0[1]).max(self.f0[2]));
+        r_lin += env[0] * fi0 * self.multi_scatter[0] * ibl_scale;
+        g_lin += env[1] * fi1 * self.multi_scatter[1] * ibl_scale;
+        b_lin += env[2] * fi2 * self.multi_scatter[2] * ibl_scale;
+
+        [
+            tonemap_srgb_u8(r_lin, lut),
+            tonemap_srgb_u8(g_lin, lut),
+            tonemap_srgb_u8(b_lin, lut),
+        ]
+    }
+}
+
+struct RenderTri {
+    verts: [usize; 3],
+    face_normal: [f32; 3],
+    corner_normals: [[f32; 3]; 3],
+    mat_idx: u16,
+    is_smooth: bool,
+}
+
 fn render_views_to_png(
     mesh: &PolyMesh,
     size: usize,
@@ -287,14 +743,31 @@ fn render_views_to_png(
     let size = size.clamp(128, 2048);
     let half = size / 2;
 
-    // Pre-extract indexed triangles with normals & base colors (avoids re-projecting shared verts per face)
-    let mut tris: Vec<([usize; 3], Vec3, [f32; 3])> = Vec::with_capacity(mesh.faces.len() * 2);
-    let mut face_normals: Vec<Vec3> = Vec::with_capacity(mesh.faces.len());
-    let mut edge_runs: Vec<(u64, u32)> = Vec::with_capacity(mesh.faces.len() * 4);
+    let materials: Vec<PreviewMaterial> = mesh
+        .materials
+        .iter()
+        .map(PreviewMaterial::from_material)
+        .collect();
+    let fallback_mat = PreviewMaterial::fallback();
+
+    // Pass 1: face normals, face areas (for weighted normals), edge runs, and CSR vertex->face adjacency.
+    let nv = mesh.verts.len();
+    let nf = mesh.faces.len();
+    let mut face_normals: Vec<Vec3> = Vec::with_capacity(nf);
+    let mut face_weights: Vec<f64> = Vec::with_capacity(nf);
+    let mut edge_runs: Vec<(u64, u32)> = Vec::with_capacity(nf * 4);
+    let mut v_counts: Vec<u32> = vec![0; nv];
+    let mut total_corners = 0usize;
+
     for (fi, f) in mesh.faces.iter().enumerate() {
         let n = mesh.face_normal(fi);
         face_normals.push(n);
+        let area = mesh.face_area(fi).max(1e-12);
+        // Quadratic face-area weighting keeps large planar CAD faces flat next to narrow bevel strips
+        // (matching Blender's Weighted Normal modifier) while leaving uniform curved meshes smooth.
+        face_weights.push(area * area);
         let nv_f = f.verts.len();
+        let valid_n = n.len_sq() > 1e-18;
         for i in 0..nv_f {
             let u = f.verts[i];
             let v = f.verts[(i + 1) % nv_f];
@@ -302,23 +775,116 @@ fn render_views_to_png(
                 let (lo, hi) = if u < v { (u as u64, v as u64) } else { (v as u64, u as u64) };
                 edge_runs.push(((lo << 32) | hi, fi as u32));
             }
-        }
-        if n.len_sq() <= 1e-18 {
-            continue;
-        }
-        let base_rgb = if let Some(mat) = mesh.materials.get(f.mat_id as usize) {
-            [mat.color[0], mat.color[1], mat.color[2]]
-        } else {
-            [0.66, 0.75, 0.86]
-        };
-        for tri in mesh.triangulate_face(fi) {
-            tris.push((tri, n, base_rgb));
+            if valid_n && u < nv {
+                v_counts[u] += 1;
+                total_corners += 1;
+            }
         }
     }
 
-    // Collect crisp feature edges (dihedral > 22 deg or boundary) with zero per-edge heap allocations
+    // Build flat CSR vertex->incident-face list (zero per-vertex heap allocations).
+    let smooth_deg = mesh.smooth_angle_deg.unwrap_or(32.0).clamp(0.0, 180.0);
+    let do_smooth = smooth_deg > 1e-3;
+    let cos_smooth = smooth_deg.to_radians().cos();
+
+    let mut v_offsets: Vec<u32> = Vec::new();
+    let mut v_faces: Vec<u32> = Vec::new();
+    if do_smooth {
+        v_offsets.resize(nv + 1, 0);
+        let mut acc = 0u32;
+        for i in 0..nv {
+            v_offsets[i] = acc;
+            acc += v_counts[i];
+        }
+        v_offsets[nv] = acc;
+        v_faces.resize(total_corners, 0);
+        let mut cursor = v_offsets[..nv].to_vec();
+        for (fi, f) in mesh.faces.iter().enumerate() {
+            if face_normals[fi].len_sq() <= 1e-18 {
+                continue;
+            }
+            for &vi in &f.verts {
+                if vi < nv {
+                    let pos = cursor[vi] as usize;
+                    v_faces[pos] = fi as u32;
+                    cursor[vi] += 1;
+                }
+            }
+        }
+    }
+
+    // Pre-extract indexed triangles with crease-preserving smooth corner normals & material index.
+    let mut tris: Vec<RenderTri> = Vec::with_capacity(nf * 2);
+    let mut face_corner_n: Vec<[f32; 3]> = Vec::new();
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        let fn0 = face_normals[fi];
+        if fn0.len_sq() <= 1e-18 {
+            continue;
+        }
+        let fn0_f32 = vec3_to_f32(fn0);
+        let mat_idx = if (f.mat_id as usize) < materials.len() {
+            f.mat_id
+        } else {
+            u16::MAX
+        };
+
+        face_corner_n.clear();
+        let mut face_is_smooth = false;
+        if do_smooth {
+            let w0 = face_weights[fi];
+            for &vi in &f.verts {
+                let mut sum = fn0 * w0;
+                if vi < nv {
+                    let start = v_offsets[vi] as usize;
+                    let end = v_offsets[vi + 1] as usize;
+                    for &nfi_u32 in &v_faces[start..end] {
+                        let nfi = nfi_u32 as usize;
+                        if nfi == fi {
+                            continue;
+                        }
+                        let fn1 = face_normals[nfi];
+                        if fn0.dot(fn1) >= cos_smooth - 1e-6 {
+                            sum += fn1 * face_weights[nfi];
+                        }
+                    }
+                }
+                let cn = if sum.len_sq() > 1e-18 {
+                    vec3_to_f32(sum.normalized())
+                } else {
+                    fn0_f32
+                };
+                if dot3(cn, fn0_f32) < 0.9995 {
+                    face_is_smooth = true;
+                }
+                face_corner_n.push(cn);
+            }
+        }
+
+        for tri in mesh.triangulate_face(fi) {
+            let corner_normals = if face_is_smooth {
+                let lookup = |vi: usize| -> [f32; 3] {
+                    f.verts
+                        .iter()
+                        .position(|&v| v == vi)
+                        .map_or(fn0_f32, |ci| face_corner_n[ci])
+                };
+                [lookup(tri[0]), lookup(tri[1]), lookup(tri[2])]
+            } else {
+                [fn0_f32; 3]
+            };
+            tris.push(RenderTri {
+                verts: tri,
+                face_normal: fn0_f32,
+                corner_normals,
+                mat_idx,
+                is_smooth: face_is_smooth,
+            });
+        }
+    }
+
+    // Collect crisp feature edges (dihedral > 26 deg or boundary) with zero per-edge heap allocations
     edge_runs.sort_unstable_by_key(|&(k, _)| k);
-    let cos_thresh = 22.0f64.to_radians().cos();
+    let cos_thresh = 26.0f64.to_radians().cos();
     let mut feature_edges: Vec<(usize, usize)> = Vec::new();
     let mut ei = 0usize;
     while ei < edge_runs.len() {
@@ -341,7 +907,7 @@ fn render_views_to_png(
     }
 
     // Reusable per-view projected vertex buffer (each vertex projected ONCE per view)
-    let mut proj_verts: Vec<[f32; 3]> = vec![[0.0; 3]; mesh.verts.len()];
+    let mut proj_verts: Vec<[f32; 3]> = vec![[0.0; 3]; nv];
 
     RENDER_POOL.with(|pool| {
         let mut fb = pool.borrow_mut();
@@ -369,9 +935,9 @@ fn render_views_to_png(
                 *dst = [sx as f32, sy as f32, sz as f32];
             }
 
-            // Light attached gently to camera (studio key + hemisphere fill + rim)
-            let key_dir = (cam.right * 0.45 + cam.up * 0.65 - cam.fwd * 0.62).normalized();
-            let fill_dir = (-cam.right * 0.6 + cam.up * 0.3 - cam.fwd * 0.5).normalized();
+            let lights = StudioLights::from_cam(cam);
+            let fwd_f32 = vec3_to_f32(cam.fwd);
+            let lut = tonemap_lut();
 
             // Tight screen bounds derived directly from projected extents (zero per-triangle overhead!)
             let half_u = 0.5 * (u_max - u_min) * scale;
@@ -383,21 +949,35 @@ fn render_views_to_png(
                 ((cy + half_v).ceil() as i32 + 2).min(vp.3),
             );
 
-            for (ti, n, base) in &tris {
+            for tri in &tris {
                 // Backface cull on outward-wound solids (cam.fwd points into scene, so front normals have dot < 0)
-                if n.dot(cam.fwd) > 0.05 {
+                if dot3(tri.face_normal, fwd_f32) > 0.05 {
                     continue;
                 }
-                let ndotk = n.dot(key_dir).abs();
-                let ndotf = n.dot(fill_dir).max(0.0);
-                let hemi = 0.5 + 0.5 * n.z;
-                let lum = (0.24 + 0.16 * hemi + 0.52 * ndotk + 0.18 * ndotf) as f32;
-                let col = [
-                    (base[0] * lum * 255.0).clamp(0.0, 255.0) as u8,
-                    (base[1] * lum * 255.0).clamp(0.0, 255.0) as u8,
-                    (base[2] * lum * 255.0).clamp(0.0, 255.0) as u8,
-                ];
-                fb.raster_tri(proj_verts[ti[0]], proj_verts[ti[1]], proj_verts[ti[2]], col, *vp);
+                let mat = if tri.mat_idx != u16::MAX {
+                    &materials[tri.mat_idx as usize]
+                } else {
+                    &fallback_mat
+                };
+                let p0 = proj_verts[tri.verts[0]];
+                let p1 = proj_verts[tri.verts[1]];
+                let p2 = proj_verts[tri.verts[2]];
+                if tri.is_smooth {
+                    fb.raster_tri_smooth(
+                        p0,
+                        p1,
+                        p2,
+                        tri.corner_normals[0],
+                        tri.corner_normals[1],
+                        tri.corner_normals[2],
+                        mat,
+                        &lights,
+                        *vp,
+                    );
+                } else {
+                    let col = mat.shade(tri.face_normal, &lights, lut);
+                    fb.raster_tri(p0, p1, p2, col, *vp);
+                }
             }
 
             // Crisp dark feature edges
